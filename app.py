@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import platform
 import queue
 import re
 import shutil
+import subprocess
 import threading
 import tkinter as tk
 from dataclasses import dataclass
@@ -296,6 +298,7 @@ class FileRenamerApp:
         self.file_count_var = tk.StringVar(value="No files selected")
         self.destination_var = tk.StringVar(value="No destination selected")
         self.status_var = tk.StringVar(value="Choose files, enter a base name, choose a destination, then preview.")
+        self.error_var = tk.StringVar()
         self.current_plan: CopyPlan | None = None
         self.last_copy_execution: CopyExecution | None = None
         self.copy_result_queue: queue.Queue[CopyExecution | Exception] = queue.Queue()
@@ -378,6 +381,15 @@ class FileRenamerApp:
             command=self.open_output_folder,
         )
 
+        self.error_label = ttk.Label(
+            self.root,
+            textvariable=self.error_var,
+            foreground="red",
+            justify="left",
+            wraplength=820,
+        )
+        self.error_label.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 12))
+
     def choose_files(self) -> None:
         file_names = filedialog.askopenfilenames(title="Choose Files")
         if not file_names:
@@ -386,6 +398,7 @@ class FileRenamerApp:
         self.selected_files = tuple(Path(file_name) for file_name in file_names)
         file_count = len(self.selected_files)
         self.file_count_var.set(f"{file_count} file{'s' if file_count != 1 else ''} selected")
+        self._hide_open_folder_button()
         self.update_preview()
 
     def choose_destination(self) -> None:
@@ -395,10 +408,12 @@ class FileRenamerApp:
 
         self.destination = Path(folder_name)
         self.destination_var.set(str(self.destination))
+        self._hide_open_folder_button()
         self.update_preview()
 
     def update_preview(self) -> None:
         self._clear_preview_table()
+        self.error_var.set("")
         self.current_plan = None
 
         if not self.selected_files:
@@ -439,6 +454,7 @@ class FileRenamerApp:
             self.preview_table.delete(item_id)
 
     def _on_input_changed(self, *_args: object) -> None:
+        self._hide_open_folder_button()
         self.update_preview()
 
     def copy_renamed_files(self) -> None:
@@ -450,6 +466,8 @@ class FileRenamerApp:
         base_name = self.base_name_var.get()
         destination = self.destination
 
+        self._hide_open_folder_button()
+        self.error_var.set("")
         self.copy_button.state(["disabled"])
         self.status_var.set(f"Copying {len(selected_files)} file(s)...")
 
@@ -484,24 +502,66 @@ class FileRenamerApp:
         self.copy_button.state(["!disabled"])
 
         if isinstance(outcome, Exception):
-            self.status_var.set(f"Copy failed: {outcome}")
+            self.status_var.set("Copy failed.")
+            self.error_var.set(str(outcome))
             return
 
         self.last_copy_execution = outcome
         self.current_plan = outcome.plan
         self._show_plan(outcome.plan)
+        self._show_copy_outcome(outcome)
+
+    def _show_copy_outcome(self, execution: CopyExecution) -> None:
         self.status_var.set(
-            f"Copy complete: {outcome.success_count} succeeded, {outcome.failure_count} failed."
+            f"Copy complete: {execution.success_count} succeeded, {execution.failure_count} failed."
         )
 
+        if execution.failure_count:
+            self.error_var.set(self._format_copy_errors(execution.failures))
+            self._hide_open_folder_button()
+            return
+
+        self.error_var.set("")
+        self._show_open_folder_button()
+
+    def _format_copy_errors(self, failures: Sequence[CopyResult]) -> str:
+        lines = ["Errors:"]
+        for failure in failures:
+            lines.append(f"- {failure.source.name}: {failure.error}")
+        return "\n".join(lines)
+
+    def _show_open_folder_button(self) -> None:
+        if not self.open_folder_button.winfo_ismapped():
+            self.open_folder_button.grid(row=0, column=2, sticky="e", padx=(10, 0))
+
+    def _hide_open_folder_button(self) -> None:
+        self.open_folder_button.grid_remove()
+
     def open_output_folder(self) -> None:
-        self.status_var.set("Open Folder will be wired after copy succeeds.")
+        if self.last_copy_execution is None:
+            return
+
+        output_dir = self.last_copy_execution.plan.output_dir
+        try:
+            _open_folder(output_dir)
+        except OSError as error:
+            self.error_var.set(f"Could not open folder: {error}")
 
 
 def run_app() -> None:
     root = tk.Tk()
     FileRenamerApp(root)
     root.mainloop()
+
+
+def _open_folder(folder: Path) -> None:
+    system = platform.system()
+    if system == "Darwin":
+        subprocess.run(["open", str(folder)], check=True)
+    elif system == "Windows":
+        os.startfile(folder)  # type: ignore[attr-defined]
+    else:
+        subprocess.run(["xdg-open", str(folder)], check=True)
 
 
 def _normalize_path(path: str | PathLike[str]) -> Path:
