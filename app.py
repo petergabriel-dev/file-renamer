@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import os
 import re
+import tkinter as tk
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
+from tkinter import ttk
 from typing import Iterable, Sequence
 
 INVALID_FILENAME_CHARS = set('<>:"/\\|?*')
@@ -150,9 +152,123 @@ def _plan_targets(
     return tuple(planned)
 
 
+class FileRenamerApp:
+    """Tkinter GUI shell for the file renamer app."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("File Renamer")
+        self.root.minsize(860, 520)
+
+        self.selected_files: tuple[Path, ...] = ()
+        self.destination: Path | None = None
+        self.base_name_var = tk.StringVar()
+        self.file_count_var = tk.StringVar(value="No files selected")
+        self.destination_var = tk.StringVar(value="No destination selected")
+        self.status_var = tk.StringVar(value="Choose files, enter a base name, choose a destination, then preview.")
+
+        self._build_widgets()
+
+    def _build_widgets(self) -> None:
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(3, weight=1)
+
+        controls = ttk.Frame(self.root, padding=12)
+        controls.grid(row=0, column=0, sticky="ew")
+        controls.columnconfigure(1, weight=1)
+
+        ttk.Button(controls, text="Choose Files", command=self.choose_files).grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(controls, textvariable=self.file_count_var).grid(
+            row=0, column=1, sticky="w", padx=(10, 0)
+        )
+
+        ttk.Label(controls, text="Base Name").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(controls, textvariable=self.base_name_var).grid(
+            row=1, column=1, sticky="ew", padx=(10, 0), pady=(10, 0)
+        )
+
+        ttk.Button(
+            controls,
+            text="Choose Destination Folder",
+            command=self.choose_destination,
+        ).grid(row=2, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(controls, textvariable=self.destination_var).grid(
+            row=2, column=1, sticky="w", padx=(10, 0), pady=(10, 0)
+        )
+
+        preview_label = ttk.Label(self.root, text="Preview")
+        preview_label.grid(row=1, column=0, sticky="w", padx=12)
+
+        table_frame = ttk.Frame(self.root, padding=(12, 6, 12, 6))
+        table_frame.grid(row=3, column=0, sticky="nsew")
+        table_frame.columnconfigure(0, weight=1)
+        table_frame.rowconfigure(0, weight=1)
+
+        self.preview_table = ttk.Treeview(
+            table_frame,
+            columns=("old_name", "new_path"),
+            show="headings",
+            height=14,
+        )
+        self.preview_table.heading("old_name", text="Old Name")
+        self.preview_table.heading("new_path", text="New Path")
+        self.preview_table.column("old_name", width=220, minwidth=160, stretch=False)
+        self.preview_table.column("new_path", width=600, minwidth=300, stretch=True)
+        self.preview_table.grid(row=0, column=0, sticky="nsew")
+
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.preview_table.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.preview_table.configure(yscrollcommand=scrollbar.set)
+
+        footer = ttk.Frame(self.root, padding=12)
+        footer.grid(row=4, column=0, sticky="ew")
+        footer.columnconfigure(1, weight=1)
+
+        self.copy_button = ttk.Button(
+            footer,
+            text="Copy Renamed Files",
+            command=self.copy_renamed_files,
+        )
+        self.copy_button.grid(row=0, column=0, sticky="w")
+
+        ttk.Label(footer, textvariable=self.status_var).grid(
+            row=0, column=1, sticky="w", padx=(10, 0)
+        )
+
+        self.open_folder_button = ttk.Button(
+            footer,
+            text="Open Folder",
+            command=self.open_output_folder,
+        )
+
+    def choose_files(self) -> None:
+        self.status_var.set("File selection will be wired in next task.")
+
+    def choose_destination(self) -> None:
+        self.status_var.set("Destination selection will be wired in next task.")
+
+    def copy_renamed_files(self) -> None:
+        self.status_var.set("Copy execution will be wired in later task.")
+
+    def open_output_folder(self) -> None:
+        self.status_var.set("Open Folder will be wired after copy succeeds.")
+
+
+def run_app() -> None:
+    root = tk.Tk()
+    FileRenamerApp(root)
+    root.mainloop()
+
+
 def _normalize_path(path: str | PathLike[str]) -> Path:
     return Path(path).expanduser().resolve(strict=False)
 
 
 def _path_key(path: Path) -> str:
     return os.path.normcase(str(_normalize_path(path)))
+
+
+if __name__ == "__main__":
+    run_app()
