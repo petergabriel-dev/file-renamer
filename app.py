@@ -1,13 +1,12 @@
-"""Core naming and copy-planning logic for File Renamer.
-
-This module intentionally contains no GUI or file-copy side effects. The GUI can
-use these functions for preview, then recompute a fresh plan before copying.
-"""
+"""Core naming, safe copy execution, and GUI code for File Renamer."""
 
 from __future__ import annotations
 
 import os
+import queue
 import re
+import shutil
+import threading
 import tkinter as tk
 from dataclasses import dataclass
 from os import PathLike
@@ -36,6 +35,36 @@ class CopyPlan:
     output_dir: Path
     uses_output_subfolder: bool
     copies: tuple[PlannedCopy, ...]
+
+
+@dataclass(frozen=True)
+class CopyResult:
+    """Result for one attempted file copy."""
+
+    source: Path
+    target: Path
+    success: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class CopyExecution:
+    """Result for a complete copy run."""
+
+    plan: CopyPlan
+    results: tuple[CopyResult, ...]
+
+    @property
+    def success_count(self) -> int:
+        return sum(1 for result in self.results if result.success)
+
+    @property
+    def failure_count(self) -> int:
+        return sum(1 for result in self.results if not result.success)
+
+    @property
+    def failures(self) -> tuple[CopyResult, ...]:
+        return tuple(result for result in self.results if not result.success)
 
 
 def clean_base_name(base_name: str) -> str:
@@ -103,6 +132,107 @@ def preview_rows(plan: CopyPlan) -> tuple[tuple[str, str], ...]:
     return tuple((copy.source.name, str(copy.target)) for copy in plan.copies)
 
 
+def copy_selected_files(
+    selected_files: Iterable[str | PathLike[str]],
+    base_name: str,
+    destination: str | PathLike[str],
+) -> CopyExecution:
+    """Recompute targets, create needed folders, and copy without overwriting."""
+
+    sources = tuple(selected_files)
+    plan = _create_execution_plan(sources, base_name, destination)
+    results = _copy_plan_files(plan)
+    executed_plan = CopyPlan(
+        cleaned_base_name=plan.cleaned_base_name,
+        destination=plan.destination,
+        output_dir=plan.output_dir,
+        uses_output_subfolder=plan.uses_output_subfolder,
+        copies=tuple(PlannedCopy(result.source, result.target) for result in results),
+    )
+
+    return CopyExecution(plan=executed_plan, results=results)
+
+
+def _create_execution_plan(
+    selected_files: Iterable[str | PathLike[str]],
+    base_name: str,
+    destination: str | PathLike[str],
+) -> CopyPlan:
+    last_error: Exception | None = None
+
+    for _attempt in range(100):
+        plan = create_copy_plan(selected_files, base_name, destination)
+        try:
+            if plan.uses_output_subfolder:
+                plan.output_dir.mkdir(parents=True, exist_ok=False)
+            else:
+                plan.output_dir.mkdir(parents=True, exist_ok=True)
+        except FileExistsError as error:
+            if not plan.uses_output_subfolder:
+                raise
+            last_error = error
+            continue
+
+        return plan
+
+    raise RuntimeError("Could not create a unique output subfolder.") from last_error
+
+
+def _copy_plan_files(plan: CopyPlan) -> tuple[CopyResult, ...]:
+    results: list[CopyResult] = []
+    reserved_target_keys: set[str] = set()
+    next_number = 1
+
+    for planned_copy in plan.copies:
+        source = planned_copy.source
+
+        while True:
+            target = plan.output_dir / f"{plan.cleaned_base_name}_{next_number:03d}{source.suffix}"
+            next_number += 1
+            target_key = _path_key(target)
+
+            if target_key in reserved_target_keys or target.exists():
+                continue
+
+            try:
+                _copy_file_without_overwrite(source, target)
+            except FileExistsError:
+                continue
+            except OSError as error:
+                results.append(
+                    CopyResult(source=source, target=target, success=False, error=str(error))
+                )
+                break
+
+            reserved_target_keys.add(target_key)
+            results.append(CopyResult(source=source, target=target, success=True))
+            break
+
+    return tuple(results)
+
+
+def _copy_file_without_overwrite(source: Path, target: Path) -> None:
+    target_created = False
+
+    with source.open("rb") as source_file:
+        try:
+            with target.open("xb") as target_file:
+                target_created = True
+                shutil.copyfileobj(source_file, target_file, length=1024 * 1024)
+        except Exception:
+            if target_created:
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+            raise
+
+    try:
+        shutil.copystat(source, target, follow_symlinks=True)
+    except OSError:
+        pass
+
+
 def _resolve_output_dir(
     sources: Sequence[Path], cleaned_base_name: str, destination: Path
 ) -> tuple[Path, bool]:
@@ -167,6 +297,9 @@ class FileRenamerApp:
         self.destination_var = tk.StringVar(value="No destination selected")
         self.status_var = tk.StringVar(value="Choose files, enter a base name, choose a destination, then preview.")
         self.current_plan: CopyPlan | None = None
+        self.last_copy_execution: CopyExecution | None = None
+        self.copy_result_queue: queue.Queue[CopyExecution | Exception] = queue.Queue()
+        self.copy_thread: threading.Thread | None = None
 
         self._build_widgets()
         self.base_name_var.trace_add("write", self._on_input_changed)
@@ -287,8 +420,7 @@ class FileRenamerApp:
             return
 
         self.current_plan = plan
-        for old_name, new_path in preview_rows(plan):
-            self.preview_table.insert("", "end", values=(old_name, new_path))
+        self._show_plan(plan)
 
         if plan.uses_output_subfolder:
             self.status_var.set(
@@ -296,6 +428,11 @@ class FileRenamerApp:
             )
         else:
             self.status_var.set(f"Preview ready: {len(plan.copies)} file(s).")
+
+    def _show_plan(self, plan: CopyPlan) -> None:
+        self._clear_preview_table()
+        for old_name, new_path in preview_rows(plan):
+            self.preview_table.insert("", "end", values=(old_name, new_path))
 
     def _clear_preview_table(self) -> None:
         for item_id in self.preview_table.get_children():
@@ -305,7 +442,57 @@ class FileRenamerApp:
         self.update_preview()
 
     def copy_renamed_files(self) -> None:
-        self.status_var.set("Copy execution will be wired in later task.")
+        self.update_preview()
+        if self.current_plan is None or self.destination is None:
+            return
+
+        selected_files = self.selected_files
+        base_name = self.base_name_var.get()
+        destination = self.destination
+
+        self.copy_button.state(["disabled"])
+        self.status_var.set(f"Copying {len(selected_files)} file(s)...")
+
+        self.copy_thread = threading.Thread(
+            target=self._copy_worker,
+            args=(selected_files, base_name, destination),
+            daemon=True,
+        )
+        self.copy_thread.start()
+        self.root.after(100, self._poll_copy_result)
+
+    def _copy_worker(
+        self,
+        selected_files: tuple[Path, ...],
+        base_name: str,
+        destination: Path,
+    ) -> None:
+        try:
+            execution = copy_selected_files(selected_files, base_name, destination)
+        except Exception as error:
+            self.copy_result_queue.put(error)
+        else:
+            self.copy_result_queue.put(execution)
+
+    def _poll_copy_result(self) -> None:
+        try:
+            outcome = self.copy_result_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._poll_copy_result)
+            return
+
+        self.copy_button.state(["!disabled"])
+
+        if isinstance(outcome, Exception):
+            self.status_var.set(f"Copy failed: {outcome}")
+            return
+
+        self.last_copy_execution = outcome
+        self.current_plan = outcome.plan
+        self._show_plan(outcome.plan)
+        self.status_var.set(
+            f"Copy complete: {outcome.success_count} succeeded, {outcome.failure_count} failed."
+        )
 
     def open_output_folder(self) -> None:
         self.status_var.set("Open Folder will be wired after copy succeeds.")

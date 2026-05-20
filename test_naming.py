@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from app import clean_base_name, create_copy_plan, preview_rows
+from app import clean_base_name, copy_selected_files, create_copy_plan, preview_rows
 
 
 class NamingPlanTests(unittest.TestCase):
@@ -107,6 +107,44 @@ class NamingPlanTests(unittest.TestCase):
 
         self.assertEqual(len(plan.copies), 500)
         self.assertLess(elapsed, 1.0)
+
+    def test_copy_execution_copies_without_overwriting_or_touching_originals(self):
+        source = self.touch("src/report.txt", "original")
+        destination = self.mkdir("dest")
+        (destination / "Batch_001.txt").write_text("existing")
+
+        execution = copy_selected_files([source], "Batch", destination)
+
+        self.assertEqual(execution.success_count, 1)
+        self.assertEqual(execution.failure_count, 0)
+        self.assertEqual(execution.results[0].target, destination / "Batch_002.txt")
+        self.assertEqual((destination / "Batch_001.txt").read_text(), "existing")
+        self.assertEqual((destination / "Batch_002.txt").read_text(), "original")
+        self.assertEqual(source.read_text(), "original")
+
+    def test_copy_execution_creates_same_source_destination_subfolder(self):
+        source = self.touch("same/original.txt", "source data")
+        destination = source.parent
+
+        execution = copy_selected_files([source], "Batch", destination)
+
+        self.assertEqual(execution.success_count, 1)
+        self.assertTrue((destination / "Batch Files").is_dir())
+        self.assertEqual(execution.results[0].target, destination / "Batch Files" / "Batch_001.txt")
+        self.assertEqual(execution.results[0].target.read_text(), "source data")
+        self.assertEqual(source.read_text(), "source data")
+
+    def test_copy_execution_captures_per_file_error(self):
+        missing_source = self.root / "src" / "missing.txt"
+        destination = self.mkdir("dest")
+
+        execution = copy_selected_files([missing_source], "Batch", destination)
+
+        self.assertEqual(execution.success_count, 0)
+        self.assertEqual(execution.failure_count, 1)
+        self.assertEqual(execution.failures[0].source, missing_source)
+        self.assertIn("No such file", execution.failures[0].error)
+        self.assertFalse(execution.failures[0].target.exists())
 
 
 if __name__ == "__main__":
