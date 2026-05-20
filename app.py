@@ -12,7 +12,7 @@ import tkinter as tk
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
-from tkinter import ttk
+from tkinter import filedialog, ttk
 from typing import Iterable, Sequence
 
 INVALID_FILENAME_CHARS = set('<>:"/\\|?*')
@@ -166,8 +166,10 @@ class FileRenamerApp:
         self.file_count_var = tk.StringVar(value="No files selected")
         self.destination_var = tk.StringVar(value="No destination selected")
         self.status_var = tk.StringVar(value="Choose files, enter a base name, choose a destination, then preview.")
+        self.current_plan: CopyPlan | None = None
 
         self._build_widgets()
+        self.base_name_var.trace_add("write", self._on_input_changed)
 
     def _build_widgets(self) -> None:
         self.root.columnconfigure(0, weight=1)
@@ -244,10 +246,63 @@ class FileRenamerApp:
         )
 
     def choose_files(self) -> None:
-        self.status_var.set("File selection will be wired in next task.")
+        file_names = filedialog.askopenfilenames(title="Choose Files")
+        if not file_names:
+            return
+
+        self.selected_files = tuple(Path(file_name) for file_name in file_names)
+        file_count = len(self.selected_files)
+        self.file_count_var.set(f"{file_count} file{'s' if file_count != 1 else ''} selected")
+        self.update_preview()
 
     def choose_destination(self) -> None:
-        self.status_var.set("Destination selection will be wired in next task.")
+        folder_name = filedialog.askdirectory(title="Choose Destination Folder")
+        if not folder_name:
+            return
+
+        self.destination = Path(folder_name)
+        self.destination_var.set(str(self.destination))
+        self.update_preview()
+
+    def update_preview(self) -> None:
+        self._clear_preview_table()
+        self.current_plan = None
+
+        if not self.selected_files:
+            self.status_var.set("Choose at least one file.")
+            return
+
+        if self.destination is None:
+            self.status_var.set("Choose a destination folder.")
+            return
+
+        try:
+            plan = create_copy_plan(
+                self.selected_files,
+                self.base_name_var.get(),
+                self.destination,
+            )
+        except ValueError as error:
+            self.status_var.set(str(error))
+            return
+
+        self.current_plan = plan
+        for old_name, new_path in preview_rows(plan):
+            self.preview_table.insert("", "end", values=(old_name, new_path))
+
+        if plan.uses_output_subfolder:
+            self.status_var.set(
+                f"Preview ready: {len(plan.copies)} file(s). Output subfolder will be created: {plan.output_dir}"
+            )
+        else:
+            self.status_var.set(f"Preview ready: {len(plan.copies)} file(s).")
+
+    def _clear_preview_table(self) -> None:
+        for item_id in self.preview_table.get_children():
+            self.preview_table.delete(item_id)
+
+    def _on_input_changed(self, *_args: object) -> None:
+        self.update_preview()
 
     def copy_renamed_files(self) -> None:
         self.status_var.set("Copy execution will be wired in later task.")
